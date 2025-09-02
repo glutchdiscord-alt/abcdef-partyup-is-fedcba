@@ -1282,6 +1282,13 @@ async function handleReadyConfirmation(interaction, sessionId) {
             console.log(`🎯 All players confirmed for session ${sessionId.slice(-6)}!`);
             session.status = 'ready';
             await storage.updateSession(sessionId, { status: 'ready' });
+            
+            // Clear all timeouts for this confirmed session
+            if (sessionTimeouts.has(sessionId)) {
+                clearTimeout(sessionTimeouts.get(sessionId));
+                sessionTimeouts.delete(sessionId);
+                console.log(`⏹️ Cleared timeout for confirmed session ${sessionId.slice(-6)}`);
+            }
 
             // Send ready notification to each player's DMs
             await sendReadyNotificationDMs(session, gameDisplayName);
@@ -1419,8 +1426,9 @@ async function endLFGSession(sessionId, reason = 'manual') {
 
         console.log(`🛑 Ending LFG session ${sessionId.slice(-6)} (reason: ${reason})`);
 
-        // Send DM to session creator if session expired with no players
-        if (reason === 'expired') {
+        // Send DM to session creator if session expired with no players (prevent duplicates)
+        if (reason === 'expired' && !session.expiredNotificationSent) {
+            session.expiredNotificationSent = true;
             await notifyCreatorOfExpiredSession(session);
         }
 
@@ -1561,19 +1569,24 @@ function startRealTimeTimer(session) {
             return;
         }
         
-        // Check if session has expired
-        const createdTime = new Date(currentSession.createdAt).getTime();
-        const currentTime = Date.now();
-        const elapsedTime = currentTime - createdTime;
-        const remainingTime = Math.max(0, (20 * 60 * 1000) - elapsedTime);
-        
-        if (remainingTime <= 0) {
-            // Session expired, end it
-            console.log(`⏰ Real-time timer detected session ${sessionId.slice(-6)} expired`);
-            clearInterval(intervalId);
-            sessionUpdateIntervals.delete(sessionId);
-            await endLFGSession(sessionId, 'expired');
-            return;
+        // Check if session has expired (but NOT if it's confirmed/ready)
+        if (currentSession.status !== 'ready') {
+            const createdTime = new Date(currentSession.createdAt).getTime();
+            const currentTime = Date.now();
+            const elapsedTime = currentTime - createdTime;
+            const remainingTime = Math.max(0, (20 * 60 * 1000) - elapsedTime);
+            
+            if (remainingTime <= 0) {
+                // Session expired, end it
+                console.log(`⏰ Real-time timer detected session ${sessionId.slice(-6)} expired`);
+                clearInterval(intervalId);
+                sessionUpdateIntervals.delete(sessionId);
+                await endLFGSession(sessionId, 'expired');
+                return;
+            }
+        } else {
+            // Session is confirmed - no timeout, only end when VC empty or manually ended
+            console.log(`🎯 Session ${sessionId.slice(-6)} is confirmed - no timeout applied`);
         }
         
         // Update session message with current timer
@@ -1595,13 +1608,18 @@ function restartSessionTimer(sessionId) {
     if (session) {
         session.createdAt = new Date().toISOString();
         
-        // Set new timeout
-        const timeoutId = setTimeout(async () => {
-            console.log(`⏰ Session ${sessionId.slice(-6)} expired`);
-            await endLFGSession(sessionId, 'expired');
-        }, 20 * 60 * 1000); // 20 minutes
-        
-        sessionTimeouts.set(sessionId, timeoutId);
+        // Only set timeout if session is not ready/confirmed
+        if (session.status !== 'ready') {
+            const timeoutId = setTimeout(async () => {
+                console.log(`⏰ Session ${sessionId.slice(-6)} expired`);
+                await endLFGSession(sessionId, 'expired');
+            }, 20 * 60 * 1000); // 20 minutes
+            
+            sessionTimeouts.set(sessionId, timeoutId);
+        } else {
+            // Session is confirmed - clear any existing timeout
+            console.log(`🎯 Cleared timeout for confirmed session ${sessionId.slice(-6)}`);
+        }
         
         // Update database with new creation time
         storage.updateSession(sessionId, { 
@@ -1635,8 +1653,14 @@ async function cleanupExpiredSessions() {
         const now = Date.now();
         const sessionsToEnd = [];
 
-        // Check for expired sessions
+        // Check for expired sessions (but NOT confirmed/ready sessions)
         for (const [sessionId, session] of activeSessions) {
+            // Never expire confirmed sessions - they only end when VC empty or manually ended
+            if (session.status === 'ready') {
+                console.log(`🎯 Skipping confirmed session ${sessionId.slice(-6)} - no timeout`);
+                continue;
+            }
+            
             const sessionAge = now - new Date(session.createdAt).getTime();
             const maxAge = 20 * 60 * 1000; // 20 minutes
 
@@ -1660,7 +1684,7 @@ async function cleanupExpiredSessions() {
                 try {
                     const channel = client.channels.cache.get(channelId);
                     if (channel && channel.members.size === 0) {
-                        console.log(`🗑️ Voice channel ${channel.name} empty for 1 minute - players finished playing`);
+                        console.log(`🗑️ Voice channel ${channel.name} empty for 5 minutes - players finished playing`);
                         
                         // Find the session associated with this voice channel
                         const associatedSession = Array.from(activeSessions.values()).find(session => 
@@ -2242,10 +2266,15 @@ async function handleLFGCommand(interaction) {
         const gameDisplayName = games.find(g => g.value === game)?.name || game;
         console.log(`🎮 New LFG session created: ${gameDisplayName} - ${gamemode} by ${interaction.user.username} (${sessionId.slice(-6)})`);
 
-        // Set timeout for session expiration
+        // Set timeout for session expiration (only for unconfirmed sessions)
         const timeoutId = setTimeout(async () => {
-            console.log(`⏰ Session ${sessionId.slice(-6)} expired`);
-            await endLFGSession(sessionId, 'expired');
+            const currentSession = activeSessions.get(sessionId);
+            if (currentSession && currentSession.status !== 'ready') {
+                console.log(`⏰ Session ${sessionId.slice(-6)} expired`);
+                await endLFGSession(sessionId, 'expired');
+            } else {
+                console.log(`🎯 Session ${sessionId.slice(-6)} is confirmed - timeout cancelled`);
+            }
         }, 20 * 60 * 1000); // 20 minutes
 
         sessionTimeouts.set(sessionId, timeoutId);
