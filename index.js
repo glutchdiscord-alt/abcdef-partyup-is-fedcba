@@ -9,30 +9,101 @@ const WebSocket = require('ws');
 const fs = require('fs');
 const path = require('path');
 
-// Database configuration optimized for fast performance and stability
+// Database configuration optimized for Render hosting stability
 const pool = new Pool({
     connectionString: process.env.DATABASE_URL,
-    max: 5,
-    min: 1,
-    idleTimeoutMillis: 10000,
-    connectionTimeoutMillis: 5000,
-    acquireTimeoutMillis: 3000,
+    max: 10, // Increased for better concurrency
+    min: 2,  // Keep minimum connections alive
+    idleTimeoutMillis: 30000, // Longer idle timeout
+    connectionTimeoutMillis: 10000, // Longer connection timeout
+    acquireTimeoutMillis: 5000,
+    keepAlive: true, // Keep connections alive
+    keepAliveInitialDelayMillis: 10000,
     ssl: process.env.DATABASE_URL?.includes('localhost') ? false : { rejectUnauthorized: false }
+});
+
+// Database connection monitoring
+pool.on('connect', (client) => {
+    console.log('🔗 New database client connected');
+});
+
+pool.on('error', (err, client) => {
+    console.error('❌ Database pool error:', err);
+    // Don't exit, let the pool handle reconnection
+});
+
+pool.on('remove', (client) => {
+    console.log('🗑️ Database client removed from pool');
 });
 
 // Health check server for Render (client will be defined later)
 let discordClient = null;
 
-const server = http.createServer((req, res) => {
+const server = http.createServer(async (req, res) => {
     if (req.url === '/health') {
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({
-            status: 'ok',
-            timestamp: new Date().toISOString(),
-            uptime: process.uptime(),
-            discord: discordClient?.isReady() ? 'connected' : 'disconnected',
-            database: 'available'
-        }));
+        try {
+            // Test database connection
+            let dbStatus = 'unknown';
+            let dbLatency = 0;
+            try {
+                const start = Date.now();
+                await pool.query('SELECT 1');
+                dbLatency = Date.now() - start;
+                dbStatus = 'connected';
+            } catch (error) {
+                dbStatus = 'disconnected';
+                console.error('Health check DB error:', error.message);
+            }
+            
+            // Check Discord status
+            const discordStatus = discordClient?.isReady() ? 'connected' : 'disconnected';
+            const discordPing = discordClient?.ws?.ping || -1;
+            
+            // Memory usage
+            const memUsage = process.memoryUsage();
+            
+            const healthData = {
+                status: discordStatus === 'connected' && dbStatus === 'connected' ? 'healthy' : 'degraded',
+                timestamp: new Date().toISOString(),
+                uptime: Math.floor(process.uptime()),
+                discord: {
+                    status: discordStatus,
+                    ping: discordPing,
+                    guilds: discordClient?.guilds?.cache?.size || 0
+                },
+                database: {
+                    status: dbStatus,
+                    latency: dbLatency,
+                    poolSize: pool.totalCount,
+                    idleCount: pool.idleCount,
+                    waitingCount: pool.waitingCount
+                },
+                memory: {
+                    rss: Math.round(memUsage.rss / 1024 / 1024),
+                    heapUsed: Math.round(memUsage.heapUsed / 1024 / 1024),
+                    heapTotal: Math.round(memUsage.heapTotal / 1024 / 1024)
+                },
+                activeSessions: activeSessions?.size || 0,
+                environment: process.env.NODE_ENV || 'production'
+            };
+            
+            res.writeHead(200, { 
+                'Content-Type': 'application/json',
+                'Cache-Control': 'no-cache'
+            });
+            res.end(JSON.stringify(healthData, null, 2));
+        } catch (error) {
+            console.error('Health check error:', error);
+            res.writeHead(500, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({
+                status: 'error',
+                error: error.message,
+                timestamp: new Date().toISOString()
+            }));
+        }
+    } else if (req.url === '/ping') {
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        res.end('pong');
     } else {
         res.writeHead(404);
         res.end('Not Found');
@@ -1554,6 +1625,9 @@ async function endLFGSession(sessionId, reason = 'manual') {
         }
 
         console.log(`✅ Successfully ended session ${sessionId.slice(-6)}`);
+        
+        // Update bot status to reflect session removal
+        updateBotStatus();
 
     } catch (error) {
         console.error(`❌ Error ending session ${sessionId}:`, error);
@@ -1861,6 +1935,40 @@ async function loadSessionData() {
     }
 }
 
+// Dynamic status updater - shows servers with active gaming sessions
+function updateBotStatus() {
+    try {
+        if (!client.isReady()) return;
+        
+        // Count servers with active sessions
+        const serversWithSessions = new Set();
+        for (const session of activeSessions.values()) {
+            if (session.status === 'waiting' || session.status === 'confirming') {
+                serversWithSessions.add(session.guildId);
+            }
+        }
+        
+        const activeServerCount = serversWithSessions.size;
+        const totalSessions = activeSessions.size;
+        
+        let statusText;
+        if (activeServerCount === 0) {
+            statusText = `${client.guilds.cache.size} servers | Ready for gaming! 🎮`;
+        } else if (activeServerCount === 1) {
+            statusText = `Managing ${totalSessions} gaming session${totalSessions === 1 ? '' : 's'} across ${activeServerCount} server 🎯`;
+        } else {
+            statusText = `Managing ${totalSessions} gaming sessions across ${activeServerCount} servers 🎮`;
+        }
+        
+        client.user.setActivity(statusText, { 
+            type: 3 // WATCHING
+        });
+        
+    } catch (error) {
+        console.error('❌ Error updating bot status:', error);
+    }
+}
+
 // Discord event handlers
 client.once('ready', async () => {
     console.log(`🚀 ${client.user.tag} Bot is online! Logged in as ${client.user.tag}`);
@@ -1868,6 +1976,12 @@ client.once('ready', async () => {
     
     // Load persistent session data
     await loadSessionData();
+    
+    // Set initial status and start status updater
+    updateBotStatus();
+    
+    // Update status every 30 seconds
+    setInterval(updateBotStatus, 30000);
     
     // Register slash commands
     const commands = [
@@ -2266,6 +2380,9 @@ async function handleLFGCommand(interaction) {
 
         // Track user session
         await storage.setUserSession(userId, sessionId);
+        
+        // Update bot status to reflect new session
+        updateBotStatus();
 
         // Create and send embed with game image
         const { embed, attachment } = createLFGEmbedWithAttachment(session);
@@ -2550,9 +2667,13 @@ async function handleQuickJoinCommand(interaction) {
     }
 }
 
-// Initialize bot with proper error handling for Render hosting
-async function startBot() {
+// Enhanced bot startup with retry logic for Render hosting
+async function startBot(retryCount = 0) {
+    const maxStartupRetries = 5;
+    
     try {
+        console.log('🚀 Starting bot initialization...');
+        
         // Ensure database is ready before starting Discord client
         await ensureDatabaseTables();
         
@@ -2561,8 +2682,19 @@ async function startBot() {
         await client.login(process.env.DISCORD_TOKEN);
         console.log('🎉 Bot initialization completed successfully!');
         
+        // Setup health monitoring
+        setupHealthMonitoring();
+        
     } catch (error) {
         console.error('❌ Failed to start bot:', error);
+        
+        if (retryCount < maxStartupRetries) {
+            const delay = Math.min(5000 * Math.pow(2, retryCount), 30000);
+            console.log(`🔄 Retrying bot startup (${retryCount + 1}/${maxStartupRetries}) in ${delay/1000}s...`);
+            await new Promise(resolve => setTimeout(resolve, delay));
+            return startBot(retryCount + 1);
+        }
+        
         console.error('🔍 Check your environment variables:');
         console.error('  - DISCORD_TOKEN (bot token)');
         console.error('  - DATABASE_URL (PostgreSQL connection)');
@@ -2584,6 +2716,47 @@ async function startBot() {
         
         process.exit(1);
     }
+}
+
+// Health monitoring system
+function setupHealthMonitoring() {
+    let lastDiscordPing = Date.now();
+    let lastDbQuery = Date.now();
+    
+    // Monitor Discord connection health
+    const discordHealthCheck = setInterval(async () => {
+        try {
+            if (!client.isReady()) {
+                console.warn('⚠️ Discord client not ready - attempting reconnection');
+                if (!isShuttingDown) {
+                    handleReconnection();
+                }
+            } else {
+                lastDiscordPing = Date.now();
+            }
+        } catch (error) {
+            console.error('❌ Discord health check failed:', error);
+        }
+    }, 30000); // Check every 30 seconds
+    
+    // Monitor database connection health
+    const dbHealthCheck = setInterval(async () => {
+        try {
+            await pool.query('SELECT 1');
+            lastDbQuery = Date.now();
+        } catch (error) {
+            console.error('❌ Database health check failed:', error);
+            // Database will automatically reconnect via pool
+        }
+    }, 60000); // Check every minute
+    
+    // Cleanup intervals on shutdown
+    process.on('exit', () => {
+        clearInterval(discordHealthCheck);
+        clearInterval(dbHealthCheck);
+    });
+    
+    console.log('🏥 Health monitoring system active');
 }
 
 // 🛑 Handle End LFG Command
@@ -2932,27 +3105,149 @@ cron.schedule('* * * * *', () => {
     cleanupExpiredSessions();
 });
 
-// Enhanced error handling for production
+// Enhanced error handling and reconnection logic for production stability
+let reconnectAttempts = 0;
+const maxReconnectAttempts = 10;
+let isShuttingDown = false;
+
 client.on('error', (error) => {
-    console.error('Discord client error:', error);
+    console.error('❌ Discord client error:', error);
+    if (!isShuttingDown) {
+        console.log('🔄 Attempting to reconnect...');
+        handleReconnection();
+    }
 });
 
 client.on('warn', (warning) => {
-    console.warn('Discord client warning:', warning);
+    console.warn('⚠️ Discord client warning:', warning);
 });
 
 client.on('shardError', (error, shardId) => {
-    console.error(`Shard ${shardId} error:`, error);
+    console.error(`❌ Shard ${shardId} error:`, error);
+    if (!isShuttingDown) {
+        handleReconnection();
+    }
 });
+
+client.on('disconnect', () => {
+    console.warn('🔌 Discord client disconnected');
+    if (!isShuttingDown) {
+        handleReconnection();
+    }
+});
+
+client.on('reconnecting', () => {
+    console.log('🔄 Discord client reconnecting...');
+});
+
+// Robust reconnection handler
+async function handleReconnection() {
+    if (isShuttingDown || reconnectAttempts >= maxReconnectAttempts) {
+        console.error('🚫 Max reconnection attempts reached or shutting down');
+        return;
+    }
+    
+    reconnectAttempts++;
+    const delay = Math.min(1000 * Math.pow(2, reconnectAttempts), 30000); // Exponential backoff, max 30s
+    
+    console.log(`🔄 Reconnection attempt ${reconnectAttempts}/${maxReconnectAttempts} in ${delay/1000}s...`);
+    
+    try {
+        await new Promise(resolve => setTimeout(resolve, delay));
+        
+        if (client.isReady()) {
+            console.log('✅ Discord client already connected');
+            reconnectAttempts = 0;
+            return;
+        }
+        
+        await client.login(process.env.DISCORD_TOKEN);
+        reconnectAttempts = 0;
+        console.log('✅ Successfully reconnected to Discord');
+        
+    } catch (error) {
+        console.error(`❌ Reconnection attempt ${reconnectAttempts} failed:`, error);
+        if (reconnectAttempts < maxReconnectAttempts) {
+            setTimeout(() => handleReconnection(), 5000);
+        } else {
+            console.error('🚫 All reconnection attempts failed. Manual intervention required.');
+        }
+    }
+}
+
+// Reset reconnection counter on successful ready event
+client.on('ready', () => {
+    reconnectAttempts = 0;
+    console.log('✅ Bot ready - reconnection counter reset');
+});
+
+// Enhanced process monitoring and crash prevention
+process.on('uncaughtException', (error) => {
+    console.error('🚨 Uncaught Exception:', error);
+    console.log('🔄 Attempting to continue operation...');
+    // Don't exit - try to recover
+});
+
+process.on('unhandledRejection', (reason, promise) => {
+    console.error('🚨 Unhandled Rejection at:', promise, 'reason:', reason);
+    console.log('🔄 Attempting to continue operation...');
+    // Don't exit - try to recover
+});
+
+// Memory monitoring and cleanup
+setInterval(() => {
+    const memUsage = process.memoryUsage();
+    const memUsedMB = Math.round(memUsage.heapUsed / 1024 / 1024);
+    
+    if (memUsedMB > 200) { // Alert if using more than 200MB
+        console.warn(`⚠️ High memory usage: ${memUsedMB}MB`);
+        
+        // Force garbage collection if available
+        if (global.gc) {
+            global.gc();
+            console.log('🗑️ Forced garbage collection');
+        }
+    }
+}, 300000); // Check every 5 minutes
 
 // Register shutdown handlers for hosting environments
 process.on('SIGINT', () => gracefulShutdown('SIGINT'));
 process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
 process.on('SIGUSR2', () => gracefulShutdown('SIGUSR2')); // For Render deployments
 
+// Keep-alive mechanism for Render
+const keepAliveInterval = setInterval(() => {
+    if (!isShuttingDown) {
+        // Simple keep-alive ping to prevent sleeping
+        console.log('💓 Keep-alive heartbeat');
+    }
+}, 300000); // Every 5 minutes
+
+// Auto-restart mechanism for critical failures
+let criticalFailureCount = 0;
+const maxCriticalFailures = 3;
+
+function handleCriticalFailure(error) {
+    criticalFailureCount++;
+    console.error(`💥 Critical failure ${criticalFailureCount}/${maxCriticalFailures}:`, error);
+    
+    if (criticalFailureCount >= maxCriticalFailures) {
+        console.error('🚨 Too many critical failures - manual intervention required');
+        process.exit(1);
+    } else {
+        console.log('🔄 Attempting auto-recovery...');
+        setTimeout(() => {
+            if (!client.isReady()) {
+                handleReconnection();
+            }
+        }, 10000);
+    }
+}
+
 // Production-grade graceful shutdown handling
 async function gracefulShutdown(signal) {
     console.log(`\n🛑 Received ${signal}, starting graceful shutdown...`);
+    isShuttingDown = true;
     
     try {
         // Save active sessions to database
