@@ -9,12 +9,14 @@ const WebSocket = require('ws');
 const fs = require('fs');
 const path = require('path');
 
-// Database configuration optimized for Replit hosting
+// Database configuration optimized for fast performance and stability
 const pool = new Pool({
     connectionString: process.env.DATABASE_URL,
-    max: 3,
-    idleTimeoutMillis: 30000,
-    connectionTimeoutMillis: 15000,
+    max: 5,
+    min: 1,
+    idleTimeoutMillis: 10000,
+    connectionTimeoutMillis: 5000,
+    acquireTimeoutMillis: 3000,
     ssl: process.env.DATABASE_URL?.includes('localhost') ? false : { rejectUnauthorized: false }
 });
 
@@ -905,19 +907,19 @@ async function updateSessionMessage(session, interaction = null) {
     }
 }
 
-// Handle user joining session
+// Handle user joining session - optimized for instant response
 async function handleJoinSession(interaction, sessionId) {
     try {
-        await interaction.deferReply({ flags: 64 });
-
         const session = activeSessions.get(sessionId);
+        const userId = interaction.user.id;
+        
+        // Fast validation checks first - no defer needed for errors
         if (!session) {
-            return interaction.editReply({
+            return interaction.reply({
                 content: '❌ **Session not found!**\n\nThis LFG session may have expired or been deleted.',
+                flags: 64
             });
         }
-
-        const userId = interaction.user.id;
 
         // Check if user is already in this session
         if (session.currentPlayers.some(player => player.id === userId)) {
@@ -925,8 +927,9 @@ async function handleJoinSession(interaction, sessionId) {
             
             // Special message for session creators
             if (session.creatorId === userId) {
-                return interaction.editReply({
+                return interaction.reply({
                     content: `✅ **You're already in this ${gameDisplayName} session!**\n\n🎮 You're all set to play! Use **/endlfg** to end your session if you want to create or join another.`,
+                    flags: 64
                 });
             } else {
                 // Create private leave button for this user
@@ -938,19 +941,24 @@ async function handleJoinSession(interaction, sessionId) {
                 
                 const leaveButtonRow = new ActionRowBuilder().addComponents(leaveButton);
                 
-                return interaction.editReply({
+                return interaction.reply({
                     content: `✅ **You're already in this ${gameDisplayName} session!**\n\n🎮 You're all set to play! Use the **Leave Session** button if you want to leave.`,
-                    components: [leaveButtonRow]
+                    components: [leaveButtonRow],
+                    flags: 64
                 });
             }
         }
 
         // Check if session is full
         if (session.currentPlayers.length >= session.playersNeeded) {
-            return interaction.editReply({
+            return interaction.reply({
                 content: '❌ **Session is full!**\n\n🔍 Look for other sessions or create your own with `/lfg`.',
+                flags: 64
             });
         }
+        
+        // Only defer for database operations
+        await interaction.deferReply({ flags: 64 });
 
         // Check if user is already in another session
         const existingUserSession = userCreatedSessions.get(userId);
@@ -1133,28 +1141,32 @@ async function handleJoinSession(interaction, sessionId) {
     }
 }
 
-// Handle user leaving session
+// Handle user leaving session - optimized for instant response  
 async function handleLeaveSession(interaction, sessionId) {
     try {
-        await interaction.deferReply({ flags: 64 });
-
         const session = activeSessions.get(sessionId);
+        const userId = interaction.user.id;
+        
+        // Fast validation checks first - no defer needed for errors
         if (!session) {
-            return interaction.editReply({
+            return interaction.reply({
                 content: '❌ **Session not found!**\n\nThis LFG session may have expired or been deleted.',
+                flags: 64
             });
         }
-
-        const userId = interaction.user.id;
 
         // Check if user is in this session
         const playerIndex = session.currentPlayers.findIndex(player => player.id === userId);
         if (playerIndex === -1) {
             const gameDisplayName = games.find(g => g.value === session.game)?.name || session.game;
-            return interaction.editReply({
+            return interaction.reply({
                 content: `❌ **You're not in this ${gameDisplayName} session!**\n\n🎮 Use the **Join Session** button to join this session first.`,
+                flags: 64
             });
         }
+        
+        // Only defer for database operations
+        await interaction.deferReply({ flags: 64 });
 
         // Remove user from session
         session.currentPlayers.splice(playerIndex, 1);
@@ -1233,17 +1245,21 @@ async function handleLeaveSession(interaction, sessionId) {
     }
 }
 
-// Handle ready confirmation
+// Handle ready confirmation - optimized for instant response
 async function handleReadyConfirmation(interaction, sessionId) {
     try {
-        await interaction.deferReply({ flags: 64 });
-
         const session = activeSessions.get(sessionId);
+        
+        // Fast validation first
         if (!session) {
-            return interaction.editReply({
+            return interaction.reply({
                 content: '❌ **Session not found!**\n\nThis LFG session may have expired or been deleted.',
+                flags: 64
             });
         }
+        
+        // Only defer for database operations
+        await interaction.deferReply({ flags: 64 });
 
         const userId = interaction.user.id;
 
@@ -1316,17 +1332,21 @@ async function handleReadyConfirmation(interaction, sessionId) {
     }
 }
 
-// Handle not ready confirmation
+// Handle not ready confirmation - optimized for instant response  
 async function handleNotReadyConfirmation(interaction, sessionId) {
     try {
-        await interaction.deferReply({ flags: 64 });
-
         const session = activeSessions.get(sessionId);
+        
+        // Fast validation first
         if (!session) {
-            return interaction.editReply({
+            return interaction.reply({
                 content: '❌ **Session not found!**\n\nThis LFG session may have expired or been deleted.',
+                flags: 64
             });
         }
+        
+        // Only defer for database operations
+        await interaction.deferReply({ flags: 64 });
 
         const userId = interaction.user.id;
 
@@ -2085,18 +2105,30 @@ client.on('voiceStateUpdate', async (oldState, newState) => {
                             });
                         }
                         
-                        // If session creator left, end the session
-                        if (userId === associatedSession.creatorId) {
-                            console.log(`👤 Session creator left voice channel, ending session ${associatedSession.id.slice(-6)}`);
-                            await endLFGSession(associatedSession.id, 'creator_left');
+                        // Check if voice channel is now completely empty (only bots remain)
+                        const humanMembersInVoice = oldChannel.members.filter(member => !member.user.bot).size;
+                        
+                        if (humanMembersInVoice === 0) {
+                            console.log(`🧹 Voice channel is now completely empty, ending session ${associatedSession.id.slice(-6)}`);
+                            await endLFGSession(associatedSession.id, 'voice_empty');
                             return;
                         }
-                        
-                        // If session becomes empty, clean it up
-                        if (associatedSession.currentPlayers.length === 0) {
-                            console.log(`🧹 Session ${associatedSession.id.slice(-6)} is now empty after voice disconnect, cleaning up...`);
-                            await endLFGSession(associatedSession.id, 'empty');
-                            return;
+
+                        // If session creator left but others remain in voice, keep session alive
+                        if (userId === associatedSession.creatorId) {
+                            console.log(`👤 Session creator left voice channel, but keeping session ${associatedSession.id.slice(-6)} alive for remaining players (${humanMembersInVoice} still in voice)`);
+                            // Optionally transfer session ownership to the next player
+                            if (associatedSession.currentPlayers.length > 0) {
+                                const newCreator = associatedSession.currentPlayers[0];
+                                associatedSession.creatorId = newCreator.id;
+                                userCreatedSessions.delete(userId);
+                                userCreatedSessions.set(newCreator.id, associatedSession.id);
+                                await storage.updateSession(associatedSession.id, {
+                                    creatorId: newCreator.id,
+                                    updatedAt: new Date()
+                                });
+                                console.log(`👑 Session ownership transferred to ${newCreator.username}`);
+                            }
                         }
                         
                         // Update the session embed
